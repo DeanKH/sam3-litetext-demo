@@ -103,8 +103,8 @@ def parse_args():
     p.add_argument(
         "--load-dtype",
         default="float32",
-        choices=["float32", "bfloat16", "float16"],
-        help="Model weight dtype on load (inference still runs under bf16 autocast)",
+        choices=["float32", "bfloat16", "float16", "int8"],
+        help="Model weight dtype on load: fp32 (default), bf16/fp16 cast, or int8 weight-only quantization (torchao). Inference still runs under bf16 autocast.",
     )
     p.add_argument(
         "--seg",
@@ -170,27 +170,54 @@ def main():
         device="cpu",
     )
 
-    load_dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[args.load_dtype]
-    if load_dtype != torch.float32:
-        # TransformerDecoderLayer.forward_ffn (sam3/model/decoder.py) intentionally
-        # disables autocast and runs its FFN Linear layers in fp32, so their
-        # weights must stay fp32 to avoid dtype mismatch with fp32 activations.
+    if args.load_dtype == "int8":
+        # INT8 weight-only quantization (torchao) on nn.Linear weights.
+        # Decoder FFN Linears run under autocast(enabled=False) in fp32, so
+        # they are excluded from quantization to avoid dtype mismatch.
+        from torchao.quantization import quantize_, Int8WeightOnlyConfig
         from sam3.model.decoder import TransformerDecoderLayer
 
-        fp32_keep = set()
+        skip_modules = set()
         for name, mod in model.named_modules():
             if isinstance(mod, TransformerDecoderLayer):
-                fp32_keep.update(f"{name}.{pn}" for pn, _ in mod.named_parameters())
+                skip_modules.update({f"{name}.linear1", f"{name}.linear2"})
 
-        n_cast = n_keep = 0
-        for name, p in model.named_parameters():
-            if p.dim() >= 2 and torch.is_floating_point(p):
-                if name in fp32_keep:
-                    n_keep += 1  # already fp32
-                else:
-                    p.data = p.data.to(load_dtype)
-                    n_cast += 1
-        print(f"Casted {n_cast} weight tensors to {args.load_dtype} (kept {n_keep} decoder-FFN tensors in fp32)")
+        n_quant = 0
+
+        def filter_fn(mod, fqn):
+            nonlocal n_quant
+            # Exact nn.Linear only: MultiheadAttention's out_proj is a Linear
+            # subclass (NonDynamicallyQuantizableLinear) whose fused path calls
+            # aten.to on the weight, unsupported by Int8Tensor.
+            if type(mod) is torch.nn.Linear and fqn not in skip_modules:
+                n_quant += 1
+                return True
+            return False
+
+        quantize_(model, Int8WeightOnlyConfig(), filter_fn=filter_fn)
+        print(f"INT8-quantized {n_quant} Linear layers (kept {len(skip_modules)} decoder-FFN Linears unquantized)")
+    else:
+        load_dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[args.load_dtype]
+        if load_dtype != torch.float32:
+            # TransformerDecoderLayer.forward_ffn (sam3/model/decoder.py) intentionally
+            # disables autocast and runs its FFN Linear layers in fp32, so their
+            # weights must stay fp32 to avoid dtype mismatch with fp32 activations.
+            from sam3.model.decoder import TransformerDecoderLayer
+
+            fp32_keep = set()
+            for name, mod in model.named_modules():
+                if isinstance(mod, TransformerDecoderLayer):
+                    fp32_keep.update(f"{name}.{pn}" for pn, _ in mod.named_parameters())
+
+            n_cast = n_keep = 0
+            for name, p in model.named_parameters():
+                if p.dim() >= 2 and torch.is_floating_point(p):
+                    if name in fp32_keep:
+                        n_keep += 1  # already fp32
+                    else:
+                        p.data = p.data.to(load_dtype)
+                        n_cast += 1
+            print(f"Casted {n_cast} weight tensors to {args.load_dtype} (kept {n_keep} decoder-FFN tensors in fp32)")
     model = model.to(device)
 
     processor = Sam3Processor(model, device=device, confidence_threshold=args.confidence_threshold)
