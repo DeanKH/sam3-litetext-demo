@@ -161,8 +161,6 @@ def main():
         compile=False,
         text_encoder_type=backbone_type,
         text_encoder_context_length=context_length,
-        text_encoder_pos_embed_table_size=args.pos_embed_table_size,
-        interpolate_pos_embed=args.interpolate_pos_embed,
         device=device,
     )
 
