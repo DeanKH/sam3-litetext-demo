@@ -4,6 +4,7 @@
 import argparse
 import os
 import re
+import time
 
 import matplotlib
 matplotlib.use("Agg")
@@ -329,9 +330,16 @@ def main():
     print(f"Prompt: '{args.prompt}'")
 
     dtype_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if device == "cuda" else torch.no_grad()
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t_inf0 = time.perf_counter()
     with dtype_ctx:
         state = processor.set_image(image)
         state = processor.set_text_prompt(args.prompt, state)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t_inf = time.perf_counter() - t_inf0
+    print(f"Inference (excl. model load): {t_inf*1000:.1f} ms")
 
     if "scores" in state and len(state["scores"]) > 0:
         print(f"Detections: {len(state['scores'])}, scores: {state['scores'].tolist()}")
@@ -357,6 +365,6 @@ def main():
 if __name__ == "__main__":
     main()
     # add wait until pressing enter to close the window
-    input("Press Enter to exit...")
+    # input("Press Enter to exit...")
 
     
