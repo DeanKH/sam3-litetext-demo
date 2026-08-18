@@ -135,8 +135,14 @@ def parse_args():
     p.add_argument(
         "--load-dtype",
         default="float32",
-        choices=["float32", "bfloat16", "float16", "int8", "int4", "prequantized"],
-        help="Model weight dtype on load: fp32 (default), bf16/fp16 cast, int8/int4 weight-only quantization (torchao), or prequantized (load a checkpoint previously saved with --save-quantized; no re-conversion). Inference still runs under bf16 autocast.",
+        choices=["float32", "bfloat16", "float16", "int8", "int4", "prequantized", "int8-dequant"],
+        help=(
+            "Model weight dtype on load: fp32 (default), bf16/fp16 cast, int8/int4 weight-only "
+            "quantization (torchao, dequantizes every forward), prequantized (checkpoint saved "
+            "with --save-quantized, loaded as-is), or int8-dequant (load INT8 checkpoint but "
+            "dequantize ONCE at load time into bf16 weights: full inference speed with small "
+            "checkpoint on disk)."
+        ),
     )
     p.add_argument(
         "--save-quantized",
@@ -183,21 +189,24 @@ def main():
     # Detect prequantized checkpoint: either explicitly requested via
     # --load-dtype prequantized, or auto-detected from embedded metadata.
     prequant_meta = try_load_prequantized_meta(checkpoint_path)
-    if args.load_dtype == "prequantized" and prequant_meta is None:
+    if args.load_dtype in ("prequantized", "int8-dequant") and prequant_meta is None:
         raise SystemExit(
             f"{checkpoint_path} is not a prequantized checkpoint "
             f"(no {_PREQUANT_KEY} metadata). Save one first with --save-quantized."
         )
     if prequant_meta is not None:
-        # Auto-switch so users can point --checkpoint at the .pt directly.
         # Metadata records the exact backbone/ctx the tensors were built with,
         # overriding filename-based detection (which may guess wrong).
         if args.backbone_type is None and "backbone_type" in prequant_meta:
             backbone_type = prequant_meta["backbone_type"]
         if args.context_length is None and "context_length" in prequant_meta:
             context_length = prequant_meta["context_length"]
-        print(f"Detected prequantized checkpoint (saved as {prequant_meta.get('load_dtype')}); skipping re-conversion")
-        args.load_dtype = "prequantized"
+        if args.load_dtype not in ("prequantized", "int8-dequant", prequant_meta.get("load_dtype", "?")):
+            # Auto-switch so users can point --checkpoint at the .pt directly.
+            print(f"Detected prequantized checkpoint (saved as {prequant_meta.get('load_dtype')}); skipping re-conversion")
+            args.load_dtype = "prequantized"
+        else:
+            print(f"Using prequantized checkpoint (saved as {prequant_meta.get('load_dtype')})")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Device: {device}")
@@ -215,14 +224,14 @@ def main():
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
     else:
-        if args.load_dtype == "int4":
-            raise SystemExit("--load-dtype int4 requires CUDA (NF4 quantization runs on GPU)")
-        if args.load_dtype == "prequantized":
-            raise SystemExit("--load-dtype prequantized requires CUDA in this setup")
+        if args.load_dtype in ("int4", "prequantized", "int8-dequant"):
+            if args.load_dtype == "int4":
+                raise SystemExit("--load-dtype int4 requires CUDA (NF4 quantization runs on GPU)")
+            raise SystemExit(f"--load-dtype {args.load_dtype} requires CUDA in this setup")
 
     model = build_sam3_image_model(
         bpe_path=bpe_path,
-        checkpoint_path=None if args.load_dtype == "prequantized" else checkpoint_path,
+        checkpoint_path=None if args.load_dtype in ("prequantized", "int8-dequant") else checkpoint_path,
         load_from_HF=False,
         enable_segmentation=True,
         enable_inst_interactivity=False,
@@ -232,7 +241,7 @@ def main():
         device="cpu",
     )
 
-    if args.load_dtype == "prequantized":
+    if args.load_dtype in ("prequantized", "int8-dequant"):
         # Checkpoint carries converted tensors (Int8Tensor/NF4Tensor/bf16).
         # torchao tensor subclasses cannot go through load_state_dict's
         # copy_ path ('Parameter' object has no attribute 'tensor_data_names'),
@@ -241,10 +250,39 @@ def main():
             sd = torch.load(f, map_location="cpu", weights_only=False)["model"]
         if context_length < 77:
             model.backbone.language_backbone.set_context_length(context_length)
-        missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
-        if missing or unexpected:
-            print(f"prequantized load: missing={len(missing)} unexpected={len(unexpected)}")
-        print("Loaded prequantized checkpoint (no re-conversion)")
+        if args.load_dtype == "int8-dequant":
+            # Materialize INT8 tensors into plain bf16 weights ONCE at load
+            # time: no per-forward dequantize overhead, while keeping the
+            # small (1/3 size) INT8 checkpoint on disk.
+            from sam3.model.decoder import TransformerDecoderLayer
+
+            fp32_keep = set()
+            for name, mod in model.named_modules():
+                if isinstance(mod, TransformerDecoderLayer):
+                    fp32_keep.update(f"{name}.{pn}" for pn, _ in mod.named_parameters())
+
+            n_deq = n_cast = 0
+            with torch.no_grad():
+                for k, v in sd.items():
+                    # NOTE: plain torch.Tensor also has a `dequantize` attr (legacy
+                    # quantized-tensor API stub), so check by class name instead.
+                    if type(v).__name__ in ("Int8Tensor", "NF4Tensor", "Int4PlainInt32Tensor"):
+                        out_dtype = torch.float32 if k in fp32_keep else torch.bfloat16
+                        sd[k] = v.dequantize(output_dtype=out_dtype)
+                        n_deq += 1
+                    elif isinstance(v, torch.Tensor) and v.dim() >= 2 and torch.is_floating_point(v):
+                        if k not in fp32_keep:
+                            sd[k] = v.to(torch.bfloat16)
+                            n_cast += 1
+            missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
+            if missing or unexpected:
+                print(f"int8-dequant load: missing={len(missing)} unexpected={len(unexpected)}")
+            print(f"Loaded INT8 checkpoint and dequantized ONCE at load: {n_deq} tensors -> bf16/fp32, {n_cast} plain tensors cast to bf16")
+        else:
+            missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
+            if missing or unexpected:
+                print(f"prequantized load: missing={len(missing)} unexpected={len(unexpected)}")
+            print("Loaded prequantized checkpoint (no re-conversion)")
     elif args.load_dtype in ("int8", "int4"):
         # Weight-only quantization (torchao) on exact nn.Linear weights.
         # Decoder FFN Linears run under autocast(enabled=False) in fp32, so
