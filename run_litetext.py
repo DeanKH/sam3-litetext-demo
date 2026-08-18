@@ -48,6 +48,37 @@ _BACKBONE_FROM_FILENAME = [
 _CTX_FROM_FILENAME = re.compile(r"ctx(\d+)", re.IGNORECASE)
 
 
+_PREQUANT_KEY = "_prequant_meta"
+
+
+def save_quantized_checkpoint(model, path, load_dtype, backbone_type=None, context_length=None):
+    """Save converted model state_dict with metadata for --load-dtype prequantized."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    sd = model.state_dict()
+    # detach to drop gradient info; keep torchao Int8Tensor/NF4Tensor as-is
+    sd = {k: v.detach().clone() if isinstance(v, torch.Tensor) else v for k, v in sd.items()}
+    meta = {"load_dtype": load_dtype}
+    if backbone_type:
+        meta["backbone_type"] = backbone_type
+    if context_length:
+        meta["context_length"] = context_length
+    torch.save({_PREQUANT_KEY: meta, "model": sd}, path)
+    size_mb = os.path.getsize(path) / 1024**2
+    print(f"Saved prequantized checkpoint: {path} ({size_mb:.1f} MiB)")
+
+
+def try_load_prequantized_meta(path):
+    """Return embedded {_PREQUANT_KEY: {...}} dict if checkpoint was saved by us, else None."""
+    try:
+        with open(path, "rb") as f:
+            ckpt = torch.load(f, map_location="meta", weights_only=False)
+        if isinstance(ckpt, dict) and _PREQUANT_KEY in ckpt:
+            return ckpt[_PREQUANT_KEY]
+    except Exception:
+        pass
+    return None
+
+
 def resolve_model_args(args):
     backbone_type = args.backbone_type
     context_length = args.context_length
@@ -103,8 +134,14 @@ def parse_args():
     p.add_argument(
         "--load-dtype",
         default="float32",
-        choices=["float32", "bfloat16", "float16", "int8"],
-        help="Model weight dtype on load: fp32 (default), bf16/fp16 cast, or int8 weight-only quantization (torchao). Inference still runs under bf16 autocast.",
+        choices=["float32", "bfloat16", "float16", "int8", "int4", "prequantized"],
+        help="Model weight dtype on load: fp32 (default), bf16/fp16 cast, int8/int4 weight-only quantization (torchao), or prequantized (load a checkpoint previously saved with --save-quantized; no re-conversion). Inference still runs under bf16 autocast.",
+    )
+    p.add_argument(
+        "--save-quantized",
+        default=None,
+        metavar="PATH",
+        help="After quantization/casting, save the converted model state_dict to PATH (reload later with --checkpoint PATH --load-dtype prequantized)",
     )
     p.add_argument(
         "--seg",
@@ -142,6 +179,25 @@ def main():
 
     checkpoint_path, backbone_type, context_length = resolve_model_args(args)
 
+    # Detect prequantized checkpoint: either explicitly requested via
+    # --load-dtype prequantized, or auto-detected from embedded metadata.
+    prequant_meta = try_load_prequantized_meta(checkpoint_path)
+    if args.load_dtype == "prequantized" and prequant_meta is None:
+        raise SystemExit(
+            f"{checkpoint_path} is not a prequantized checkpoint "
+            f"(no {_PREQUANT_KEY} metadata). Save one first with --save-quantized."
+        )
+    if prequant_meta is not None:
+        # Auto-switch so users can point --checkpoint at the .pt directly.
+        # Metadata records the exact backbone/ctx the tensors were built with,
+        # overriding filename-based detection (which may guess wrong).
+        if args.backbone_type is None and "backbone_type" in prequant_meta:
+            backbone_type = prequant_meta["backbone_type"]
+        if args.context_length is None and "context_length" in prequant_meta:
+            context_length = prequant_meta["context_length"]
+        print(f"Detected prequantized checkpoint (saved as {prequant_meta.get('load_dtype')}); skipping re-conversion")
+        args.load_dtype = "prequantized"
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Device: {device}")
     print(f"Checkpoint: {checkpoint_path}")
@@ -157,10 +213,15 @@ def main():
 
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
+    else:
+        if args.load_dtype == "int4":
+            raise SystemExit("--load-dtype int4 requires CUDA (NF4 quantization runs on GPU)")
+        if args.load_dtype == "prequantized":
+            raise SystemExit("--load-dtype prequantized requires CUDA in this setup")
 
     model = build_sam3_image_model(
         bpe_path=bpe_path,
-        checkpoint_path=checkpoint_path,
+        checkpoint_path=None if args.load_dtype == "prequantized" else checkpoint_path,
         load_from_HF=False,
         enable_segmentation=True,
         enable_inst_interactivity=False,
@@ -170,11 +231,27 @@ def main():
         device="cpu",
     )
 
-    if args.load_dtype == "int8":
-        # INT8 weight-only quantization (torchao) on nn.Linear weights.
+    if args.load_dtype == "prequantized":
+        # Checkpoint carries converted tensors (Int8Tensor/NF4Tensor/bf16).
+        # torchao tensor subclasses cannot go through load_state_dict's
+        # copy_ path ('Parameter' object has no attribute 'tensor_data_names'),
+        # so bypass the builder's _load_checkpoint and use assign=True.
+        with open(checkpoint_path, "rb") as f:
+            sd = torch.load(f, map_location="cpu", weights_only=False)["model"]
+        if context_length < 77:
+            model.backbone.language_backbone.set_context_length(context_length)
+        missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
+        if missing or unexpected:
+            print(f"prequantized load: missing={len(missing)} unexpected={len(unexpected)}")
+        print("Loaded prequantized checkpoint (no re-conversion)")
+    elif args.load_dtype in ("int8", "int4"):
+        # Weight-only quantization (torchao) on exact nn.Linear weights.
         # Decoder FFN Linears run under autocast(enabled=False) in fp32, so
-        # they are excluded from quantization to avoid dtype mismatch.
-        from torchao.quantization import quantize_, Int8WeightOnlyConfig
+        # they are excluded to avoid dtype mismatch. MultiheadAttention's
+        # out_proj (Linear subclass) is also excluded (Int8/Int4Tensor does
+        # not support the fused aten.to call in MHA forward).
+        # NOTE: Int4WeightOnlyConfig (int4 "plain") requires Meta's mslk
+        # package, so int4 falls back to torchao's NF4Tensor via to_nf4().
         from sam3.model.decoder import TransformerDecoderLayer
 
         skip_modules = set()
@@ -183,19 +260,36 @@ def main():
                 skip_modules.update({f"{name}.linear1", f"{name}.linear2"})
 
         n_quant = 0
+        if args.load_dtype == "int8":
+            from torchao.quantization import quantize_, Int8WeightOnlyConfig
 
-        def filter_fn(mod, fqn):
-            nonlocal n_quant
-            # Exact nn.Linear only: MultiheadAttention's out_proj is a Linear
-            # subclass (NonDynamicallyQuantizableLinear) whose fused path calls
-            # aten.to on the weight, unsupported by Int8Tensor.
-            if type(mod) is torch.nn.Linear and fqn not in skip_modules:
-                n_quant += 1
-                return True
-            return False
+            def filter_fn(mod, fqn):
+                nonlocal n_quant
+                # Exact nn.Linear only (see comment above)
+                if type(mod) is torch.nn.Linear and fqn not in skip_modules:
+                    n_quant += 1
+                    return True
+                return False
 
-        quantize_(model, Int8WeightOnlyConfig(), filter_fn=filter_fn)
-        print(f"INT8-quantized {n_quant} Linear layers (kept {len(skip_modules)} decoder-FFN Linears unquantized)")
+            quantize_(model, Int8WeightOnlyConfig(), filter_fn=filter_fn)
+        else:
+            from torchao.quantization import to_nf4
+
+            # NF4 block divisibility: use block_size=32/scaler_block_size=32
+            # so ViT MLP Linears (4736x1024 etc.) also qualify. Tiny or
+            # oddly-shaped Linears are still kept in bf16 (negligible memory).
+            MIN_NUMEL = 1 << 16
+            BS = SBS = 32
+            def _nf4_ok(w):
+                return w.shape[0] % BS == 0 and w.shape[1] % BS == 0 and (w.shape[0] // BS) * (w.shape[1] // BS) % SBS == 0
+            with torch.no_grad():
+                for name, mod in model.named_modules():
+                    if type(mod) is torch.nn.Linear and name not in skip_modules and mod.weight.numel() >= MIN_NUMEL and _nf4_ok(mod.weight):
+                        # NF4 quantization runs on GPU (CPU path is very slow)
+                        nf4 = to_nf4(mod.weight.data.to(torch.bfloat16).to(device), block_size=BS, scaler_block_size=SBS)
+                        mod.weight = torch.nn.Parameter(nf4, requires_grad=False)
+                        n_quant += 1
+        print(f"{args.load_dtype.upper()}-quantized {n_quant} Linear layers (kept {len(skip_modules)} decoder-FFN Linears unquantized)")
     else:
         load_dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[args.load_dtype]
         if load_dtype != torch.float32:
@@ -219,6 +313,14 @@ def main():
                         n_cast += 1
             print(f"Casted {n_cast} weight tensors to {args.load_dtype} (kept {n_keep} decoder-FFN tensors in fp32)")
     model = model.to(device)
+
+    if args.save_quantized:
+        model_to_save = model.cpu()
+        save_quantized_checkpoint(
+            model_to_save, args.save_quantized, args.load_dtype,
+            backbone_type=backbone_type, context_length=context_length,
+        )
+        return
 
     processor = Sam3Processor(model, device=device, confidence_threshold=args.confidence_threshold)
 
@@ -254,3 +356,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # add wait until pressing enter to close the window
+    input("Press Enter to exit...")
+
+    
